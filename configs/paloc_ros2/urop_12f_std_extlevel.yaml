@@ -1,0 +1,55 @@
+/pgo_localization:
+  ros__parameters:
+    common.lid_topic: /ouster/points
+    common.imu_topic: /imu/data
+    common.acc_cov: 0.01
+    common.b_acc_cov: 0.0001
+    common.gyr_cov: 0.001
+    common.b_gyr_cov: 1.0e-05
+    common.extrinsic_T: [-0.08715, 0.001092, 0.089578]
+    common.extrinsic_R: [-0.999284, -0.035664, 0.012672, 0.035733, -0.999348, 0.005261,
+      0.012476, 0.00571, 0.999906]
+    common.odom_link: camera_init
+    common.scan_filter_size: 0.1
+    common.map_viewer_size: 0.4
+    common.map_saved_size: 0.1
+    common.useImuFrame: false
+    common.useLoopClosure: true    # [std 09-03] loop ON + guards
+    common.saveResultBag: false
+    common.saveResultBodyFrame: true
+    common.saveKeyFrame: false
+    common.initial_pose: [-0.153442515814, 0.988157575663, 0.0, -2.43510830196, -0.988157575663, -0.153442515814, 0.0, -19.540890917, 0.0, 0.0, 1.0, -0.361163835583, 0.0, 0.0, 0.0, 1.0]
+    lio.lidar_type: 3
+    lio.scan_line: 32
+    lio.scan_rate: 10
+    lio.timestamp_unit: 3
+    lio.blind: 0.5
+    lio.fov_degree: 180
+    lio.det_range: 60.0
+    lio.point_filter_num: 3
+    lio.max_iteration: 3
+    lio.filter_size_corner: 0.1
+    lio.filter_size_surf: 0.1
+    lio.filter_size_map: 0.2
+    lio.cube_side_length: 1000
+    pgo.useGlobalPrior: true
+    pgo.icpO3dType: 1
+    pgo.useZGate: false
+    pgo.loopZOffset: 2.0
+    pgo.mapJumpZMax: 0.3
+    pgo.mapJumpXYMax: 1.5
+    pgo.mapJumpRotMax: 0.03
+    pgo.refineInitialPose: false
+    pgo.icpAcceptFitness: 0.9
+    pgo.icpAcceptRelRmse: 0.001
+    pgo.minLocalMapPts: 1000
+    pgo.SKIP_FRAMES: 5
+    pgo.historyKeyframeSearchRadius: 10.0
+    pgo.historyKeyframeSearchTimeDiff: 40.0
+    pgo.filterNodeNum: 10
+    pgo.loopFitnessScoreThreshold: 0.3
+    common.sequence: 12th_floor
+    config_directory: /root/src/PALoc/paloc/config/
+    save_directory: /root/data/result/
+    prior_map_directory: /root/data/prior_map/
+    use_sim_time: false

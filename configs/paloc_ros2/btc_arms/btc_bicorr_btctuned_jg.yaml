@@ -1,0 +1,62 @@
+/pgo_localization:
+  ros__parameters:
+    common.lid_topic: /ouster/points
+    common.imu_topic: /imu
+    common.acc_cov: 0.01
+    common.b_acc_cov: 0.0001
+    common.gyr_cov: 0.001
+    common.b_gyr_cov: 1.0e-05
+    common.extrinsic_T: [-0.185349, 0.005689, 0.15405]
+    common.extrinsic_R: [0.999775924, 0.01947902, -0.00828666, -0.019455559, 0.99980651,
+      0.002902375, 0.008341592, -0.002740503, 0.999961453]
+    common.odom_link: camera_init
+    common.scan_filter_size: 0.1
+    common.map_viewer_size: 0.4
+    common.map_saved_size: 0.1
+    common.useImuFrame: false
+    common.useLoopClosure: true    # [std 09-03] loop ON + guards
+    common.saveResultBag: false
+    common.saveResultBodyFrame: true
+    common.saveKeyFrame: false
+    common.initial_pose: [-0.133632, 0.99103, -0.001691, 0.782837, -0.990942, -0.133643,
+      -0.013178, -0.086623, -0.013286, -8.5e-05, 0.999912, -0.499431, 0.0, 0.0, 0.0,
+      1.0]
+    lio.lidar_type: 3
+    lio.scan_line: 32
+    lio.scan_rate: 10
+    lio.timestamp_unit: 3
+    lio.blind: 0.5
+    lio.fov_degree: 180
+    lio.det_range: 60.0
+    lio.point_filter_num: 3
+    lio.max_iteration: 3
+    lio.filter_size_corner: 0.1
+    lio.filter_size_surf: 0.1
+    lio.filter_size_map: 0.2
+    lio.cube_side_length: 1000
+    pgo.useGlobalPrior: true
+    pgo.icpO3dType: 1
+    pgo.useZGate: false
+    pgo.zGateRate: 0.08
+    pgo.zGateWindow: 1.0
+    pgo.zGateHold: 6.0
+    pgo.mapJumpZMax: 0.3
+    pgo.mapJumpXYMax: 1.5
+    pgo.mapJumpRotMax: 0.03
+    pgo.loopZOffset: 2.0
+    pgo.SKIP_FRAMES: 5
+    pgo.historyKeyframeSearchRadius: 10.0
+    pgo.historyKeyframeSearchTimeDiff: 40.0
+    pgo.filterNodeNum: 10
+    pgo.loopFitnessScoreThreshold: 0.3
+    common.sequence: BiCorridor
+    config_directory: /root/src/PALoc/paloc/config/
+    save_directory: /root/data/result/
+    prior_map_directory: /root/data/prior_map/
+    use_sim_time: false
+    # [BTC 2026-12-01] tuned BTC (sim 0.6, 3 projection planes, voxel 0.25, plane thr 0.005), score >= 0.70, plus PALoc pose gates (radius 10 m, loopZOffset)
+    pgo.btcLoopFile: "/root/data/results/btc_eval/bicorr_K10/loopfile_sw_c_ABC.txt"
+    pgo.btcMinScore: 0.7
+    pgo.btcUseGates: true
+    # [BTC 2026-12-02] loop jump gate: same limit as the map factor (mapJumpXYMax)
+    pgo.btcMaxCorr: 1.5

@@ -1,0 +1,324 @@
+diff --git a/paloc/include/base_type.cpp b/paloc/include/base_type.cpp
+index c703408..be7fabd 100644
+--- a/paloc/include/base_type.cpp
++++ b/paloc/include/base_type.cpp
+@@ -267,6 +267,19 @@ int DEGENERACY_THRES;
+ double correspondenceDis;
+ double mapRadius;
+ double map_filter_size;
++// [2026-08-31] stair-transition map-factor gating
++bool useZGate;
++double zGateRate;
++double zGateWindow;
++double zGateHold;
++int minLocalMapPts;
++double mapJumpZMax;
++double mapJumpXYMax;
++double mapJumpRotMax;
++bool refineInitialPose;
++double icpAcceptFitness;
++double icpAcceptRelRmse;
++double localMapZCrop;   // [2026-09-13] local-map z half-height; 1e9 = original (no z-crop)
+ 
+ double historyKeyframeSearchRadius;
+ double historyKeyframeSearchTimeDiff;
+@@ -354,6 +367,19 @@ void LoadRosParams(ros::NodeHandle &nh) {
+     nh.param<double>("pgo/correspondence_dis", correspondenceDis, 2.0);
+     nh.param<double>("pgo/map_radius", mapRadius, 80.0);
+     nh.param<double>("pgo/map_filter_size", map_filter_size, 0.1);
++    // [2026-08-31] stair-transition map-factor gating (off by default)
++    nh.param<bool>("pgo/useZGate", useZGate, false);
++    nh.param<double>("pgo/zGateRate", zGateRate, 0.08);
++    nh.param<double>("pgo/zGateWindow", zGateWindow, 2.0);
++    nh.param<double>("pgo/zGateHold", zGateHold, 6.0);
++    nh.param<int>("pgo/minLocalMapPts", minLocalMapPts, 1000);
++    nh.param<double>("pgo/mapJumpZMax", mapJumpZMax, 1e9);   // guards off by default
++    nh.param<double>("pgo/mapJumpXYMax", mapJumpXYMax, 1e9);
++    nh.param<double>("pgo/mapJumpRotMax", mapJumpRotMax, 1e9);
++    nh.param<bool>("pgo/refineInitialPose", refineInitialPose, true);
++    nh.param<double>("pgo/icpAcceptFitness", icpAcceptFitness, 0.0);  // 0 = off (원본 동작)
++    nh.param<double>("pgo/icpAcceptRelRmse", icpAcceptRelRmse, 1e-3);
++    nh.param<double>("pgo/localMapZCrop", localMapZCrop, 2.5);   // [2026-09-13] default keeps the 08-31 behaviour
+     // for stairs
+     nh.param<double>("pgo/loopZOffset", LOOP_Z_OFFSET, 10.0);
+     nh.param<double>("pgo/filterDis", filterDis, 20.0);
+diff --git a/paloc/include/base_type.hpp b/paloc/include/base_type.hpp
+index ae82653..33134e6 100644
+--- a/paloc/include/base_type.hpp
++++ b/paloc/include/base_type.hpp
+@@ -72,6 +72,19 @@ extern int icpO3dType;
+ extern double correspondenceDis;
+ extern double mapRadius;
+ extern double map_filter_size;
++// [2026-08-31] stair-transition map-factor gating (BiCorridor floor re-snap)
++extern bool useZGate;
++extern double zGateRate;    // |dz/dt| trigger threshold [m/s]
++extern double zGateWindow;  // trailing window for z-rate estimate [s]
++extern double zGateHold;    // keep gating this long after last trigger [s]
++extern int minLocalMapPts;  // skip map factor when cropped local map is smaller
++extern double mapJumpZMax;  // reject map factor when ICP jumps farther than this from prediction
++extern double localMapZCrop;  // [2026-09-13] local-map z half-height (1e9 = original, no z-crop)
++extern double mapJumpXYMax;
++extern double mapJumpRotMax;
++extern bool refineInitialPose;  // false: trust yaml initial_pose, skip built-in single-scan refinement
++extern double icpAcceptFitness;   // >0: relaxed map-ICP acceptance (fitness gate)
++extern double icpAcceptRelRmse;
+ 
+ extern double historyKeyframeSearchRadius;
+ extern double historyKeyframeSearchTimeDiff;
+diff --git a/paloc/launch/fp_os128_corridor.launch b/paloc/launch/fp_os128_corridor.launch
+index 9bef3de..519b0b8 100644
+--- a/paloc/launch/fp_os128_corridor.launch
++++ b/paloc/launch/fp_os128_corridor.launch
+@@ -3,8 +3,8 @@
+     <param name="/use_sim_time" value="false"/>
+     <!--all folder must be end with '/'-->
+     <param name="config_directory" type="string" value="$(find paloc)/config/"/>
+-    <param name="save_directory" type="string" value="/home/xchu/data/paloc_result/"/>
+-    <param name="prior_map_directory" type="string" value="/home/xchu/data/prior_map/paloc_map_file/"/>
++    <param name="save_directory" type="string" value="/root/data/result/"/>
++    <param name="prior_map_directory" type="string" value="/root/data/prior_map/"/>
+ 
+     <arg name="sequence" default="20220216_corridor_day_ref"/>
+ 
+diff --git a/paloc/launch/fp_os128_corridor_loc.launch b/paloc/launch/fp_os128_corridor_loc.launch
+index fe85973..e2584d4 100644
+--- a/paloc/launch/fp_os128_corridor_loc.launch
++++ b/paloc/launch/fp_os128_corridor_loc.launch
+@@ -15,8 +15,8 @@
+     <param name="/use_sim_time" value="false"/>
+     <!--all folder must be end with '/'-->
+     <param name="config_directory" type="string" value="$(find paloc)/config/"/>
+-    <param name="save_directory" type="string" value="/home/xchu/data/paloc_result/"/>
+-    <param name="prior_map_directory" type="string" value="/home/xchu/data/prior_map/paloc_map_file/"/>
++    <param name="save_directory" type="string" value="/root/data/result/"/>
++    <param name="prior_map_directory" type="string" value="/root/data/prior_map/"/>
+ 
+     <arg name="sequence" default="20220216_corridor_day_ref"/>
+ 
+diff --git a/paloc/launch/geode_alpha_vlp16.launch b/paloc/launch/geode_alpha_vlp16.launch
+index 5056b7b..bf5aac8 100644
+--- a/paloc/launch/geode_alpha_vlp16.launch
++++ b/paloc/launch/geode_alpha_vlp16.launch
+@@ -3,11 +3,11 @@
+     <param name="/use_sim_time" value="false"/>
+     <!--all folder must be end with '/'-->
+     <param name="config_directory" type="string" value="$(find paloc)/config/"/>
+-    <param name="save_directory" type="string" value="/home/xchu/data/paloc_result/"/>
+-    <param name="prior_map_directory" type="string" value="/home/xchu/data/prior_map/paloc_map_file/"/>
++    <param name="save_directory" type="string" value="/root/data/result/"/>
++    <param name="prior_map_directory" type="string" value="/root/data/prior_map/"/>
+ 
+     <!--The name of your prior map file must be the same with sequence name, e.g. stairs_bob.pcd -->
+-    <arg name="sequence" default="stairs_bob"/>
++    <arg name="sequence" default="stairs_alpha"/>
+ 
+     <!-- set your mapping params-->
+     <rosparam file="$(find paloc)/config/yaml/geode_alpha_vlp16.yaml" command="load"/>
+@@ -23,6 +23,6 @@
+           args="-d $(find paloc)/config/rviz/ouster_indoors.rviz"/>
+ 
+     <!--set your data bag path-->
+-    <arg name="bag_path"   default="/media/xchu/新加卷/GEODE/Stairs/stairs_bob.bag"/>
++    <arg name="bag_path"   default="/root/data/bags/"/>
+ 
+ </launch>
+diff --git a/paloc/launch/geode_beta_os64.launch b/paloc/launch/geode_beta_os64.launch
+index 04b174e..06049d1 100644
+--- a/paloc/launch/geode_beta_os64.launch
++++ b/paloc/launch/geode_beta_os64.launch
+@@ -2,12 +2,12 @@
+     <!-- set your data config -->
+     <param name="/use_sim_time" value="false"/>
+     <param name="config_directory" type="string" value="$(find paloc)/config/"/>
+-    <param name="save_directory" type="string" value="/home/xchu/data/paloc_result/"/>
+-    <param name="prior_map_directory" type="string" value="/home/xchu/data/prior_map/paloc_map_file/"/>
++    <param name="save_directory" type="string" value="/root/data/result/"/>
++    <param name="prior_map_directory" type="string" value="/root/data/prior_map/"/>
+ 
+     <!--set your data bag path-->
+     <arg name="bag_path"
+-         default="/media/xchu/新加卷/GEODE/Stairs/stairs_bob.bag"/>
++         default="/root/data/bags/"/>
+     <arg name="sequence" default="stairs_bob"/>
+ 
+     <!-- set your mapping params-->
+diff --git a/paloc/launch/ms_3dm_pandar32.launch b/paloc/launch/ms_3dm_pandar32.launch
+index d1a5a39..7f276a2 100644
+--- a/paloc/launch/ms_3dm_pandar32.launch
++++ b/paloc/launch/ms_3dm_pandar32.launch
+@@ -3,8 +3,8 @@
+     <param name="/use_sim_time" value="false"/>
+     <!--all folder must be end with '/'-->
+     <param name="config_directory" type="string" value="$(find paloc)/config/"/>
+-    <param name="save_directory" type="string" value="/home/xchu/data/paloc_result/"/>
+-    <param name="prior_map_directory" type="string" value="/home/xchu/data/prior_map/paloc_map_file/"/>
++    <param name="save_directory" type="string" value="/root/data/result/"/>
++    <param name="prior_map_directory" type="string" value="/root/data/prior_map/"/>
+ 
+     <arg name="sequence" default="parkinglot_raw"/>
+ 
+diff --git a/paloc/launch/ms_sbg_pandar32.launch b/paloc/launch/ms_sbg_pandar32.launch
+index ce22c20..cfdd994 100644
+--- a/paloc/launch/ms_sbg_pandar32.launch
++++ b/paloc/launch/ms_sbg_pandar32.launch
+@@ -3,8 +3,8 @@
+     <param name="/use_sim_time" value="false"/>
+     <!--all folder must be end with '/'-->
+     <param name="config_directory" type="string" value="$(find paloc)/config/"/>
+-    <param name="save_directory" type="string" value="/home/xchu/data/paloc_result/"/>
+-    <param name="prior_map_directory" type="string" value="/home/xchu/data/prior_map/paloc_map_file/"/>
++    <param name="save_directory" type="string" value="/root/data/result/"/>
++    <param name="prior_map_directory" type="string" value="/root/data/prior_map/"/>
+ 
+     <arg name="sequence" default="parkinglot_raw"/>
+ 
+diff --git a/paloc/launch/newer_colleage_os128.launch b/paloc/launch/newer_colleage_os128.launch
+index acf132d..ac01c73 100644
+--- a/paloc/launch/newer_colleage_os128.launch
++++ b/paloc/launch/newer_colleage_os128.launch
+@@ -2,8 +2,8 @@
+     <!-- set your data config -->
+     <param name="/use_sim_time" value="false"/>
+     <param name="config_directory" type="string" value="$(find paloc)/config/"/>
+-    <param name="save_directory" type="string" value="/home/xchu/data/paloc_result/"/>
+-    <param name="prior_map_directory" type="string" value="/home/xchu/data/prior_map/paloc_map_file/"/>
++    <param name="save_directory" type="string" value="/root/data/result/"/>
++    <param name="prior_map_directory" type="string" value="/root/data/prior_map/"/>
+ 
+ <!--    <arg name="sequence" default="nc"/>-->
+     <arg name="sequence" default="maths-institute"/>
+diff --git a/paloc/src/paloc/paloc.cpp b/paloc/src/paloc/paloc.cpp
+index 32970fb..ba0515a 100644
+--- a/paloc/src/paloc/paloc.cpp
++++ b/paloc/src/paloc/paloc.cpp
+@@ -372,6 +372,17 @@ void PALoc::InitSystem(Measurement &measurement) {
+         trans = icp.transformation_;
+         double score = icp.inlier_rmse_;
+         double overlap = icp.fitness_;
++        // [2026-09-01] optionally trust the yaml pose as-is: the built-in refinement uses a
++        // single sparse scan with 2 m correspondences and can converge to a *tilted* local
++        // optimum (12F: yaml tilt 2.1deg -> "refined" 15.2deg, fitness 0.96 -> whole
++        // trajectory rigidly tilted, z bulge +4.5 m on an out-and-back walk). Our yaml poses
++        // are produced offline from multi-scan ICP with trajectory-level verification.
++        if (!refineInitialPose) {
++            const double tilt_check = std::acos(std::min(1.0, std::max(-1.0, trans(2, 2))));
++            std::cout << BOLDYELLOW << "refineInitialPose=false: keep yaml pose (refined tilt was "
++                      << tilt_check * 57.2958 << " deg, rejected)" << std::endl;
++            trans = initialPose;
++        }
+         measurement_curr.global_pose = Matrix2Pose6D(trans);
+         measurement_curr.global_score = score;
+ 
+@@ -636,23 +647,79 @@ void PALoc::AddMapPriorFactorO3D() {
+ void PALoc::AddMapPriorFactor() {
+     if (curr_node_idx < 1) return;
+ 
++    // [2026-08-31] stair-transition gating: while climbing, the ±2.5 m z-crop
++    // contains BOTH floors, so map-ICP is ambiguous (floor re-snap, 함정 ⑪).
++    // Detect transition from LIO z-rate (deterministic front-end) and skip the
++    // map factor while it persists; odometry factors carry the graph through.
++    if (useZGate) {
++        static double lastZGateTime = -1e9;
++        const double t_curr = keyMeasures.at(curr_node_idx).lidar_time;
++        const double z_curr = keyMeasures.at(curr_node_idx).key_pose.z;
++        int j = curr_node_idx;
++        while (j > 0 && t_curr - keyMeasures.at(j - 1).lidar_time <= zGateWindow) j--;
++        const double dt = t_curr - keyMeasures.at(j).lidar_time;
++        if (dt > 0.5 * zGateWindow) {
++            const double z_rate = std::fabs(z_curr - keyMeasures.at(j).key_pose.z) / dt;
++            if (z_rate > zGateRate) lastZGateTime = t_curr;
++        }
++        if (t_curr - lastZGateTime < zGateHold) {
++            keyMeasures.at(curr_node_idx).global_pose.valid = false;
++            std::cout << BOLDYELLOW << "MAP FACTOR GATED (z-rate) node " << curr_node_idx
++                      << ", t_since_trigger " << t_curr - lastZGateTime << std::endl;
++            return;
++        }
++    }
++
+     TicToc tic_toc;
+     pcl::PointCloud<PointT>::Ptr raw_cloud(new pcl::PointCloud<PointT>());
+     pcl::copyPointCloud(*keyMeasures.at(curr_node_idx).lidar, *raw_cloud);
+     pcl::PointCloud<pcl::PointXYZI>::Ptr local_map = extractLocalMap(globalmap_filter_ptr, predict_pose.matrix(),
+                                                                      mapRadius);
+-    kdtreeSurfFromMap->setInputCloud(local_map);
+     std::cout << "Extracted localmap points: " << local_map->size() << ", " << globalmap_filter_ptr->size()
+               << std::endl;
++
++    // [2026-08-31] guard: near-empty local map = predicted pose off/outside the prior map.
++    // Feeding it onward starves ICP and a tiny cloud can crash the FLANN kd-tree
++    // (observed SIGSEGV with 4-point maps). Coast on odometry instead.
++    if ((int)local_map->size() < minLocalMapPts) {
++        keyMeasures.at(curr_node_idx).global_pose.valid = false;
++        std::cout << BOLDYELLOW << "LOCALMAP TOO SMALL (" << local_map->size()
++                  << " < " << minLocalMapPts << ") - skip map factor, node " << curr_node_idx << std::endl;
++        return;
++    }
++    kdtreeSurfFromMap->setInputCloud(local_map);
+     std::cout << "Extracted localmap cost: " << tic_toc.toc() << " ms." << std::endl;
+ 
+     double t1 = tic_toc.toc();
+     Pose6D predict_pose6d = Matrix2Pose6D(predict_pose.matrix());
++    const Pose6D pre_icp_pose = predict_pose6d;   // for the jump guard below
+     relative_fitness = 0.0;
+     relative_rmse = std::numeric_limits<double>::max();
+     bool isOptimzed = Point2PlaneICPLM(raw_cloud, local_map, predict_pose6d, correspondenceDis);
+     std::cout << "ICP COV:" << icp_cov.diagonal().transpose() << std::endl;
+ 
++    // [2026-08-31] jump guard: in repeated multi-floor structures a converged-but-wrong
++    // ICP (floor re-snap) pulls the pose far from the odometry prediction. Legit map
++    // corrections are cm-scale (odometry z-drift ~4cm/123s), so a large jump is a
++    // misregistration signature, not a correction. Reject the factor, keep odometry.
++    if (isOptimzed) {
++        double jdx = predict_pose6d.x - pre_icp_pose.x, jdy = predict_pose6d.y - pre_icp_pose.y;
++        double jdz = std::fabs(predict_pose6d.z - pre_icp_pose.z);
++        double jdxy = std::sqrt(jdx * jdx + jdy * jdy);
++        // rotation delta too: an orientation-erroneous anchor rigidly rotates the whole
++        // odometry chain about itself (z-warp growing with distance) - translation-only
++        // checks miss it (observed: 12F +3.5 m z-bump from one pitch-off anchor).
++        Eigen::Matrix3d Rpre = Pose6D2Matrix(pre_icp_pose).block<3, 3>(0, 0);
++        Eigen::Matrix3d Rpost = Pose6D2Matrix(predict_pose6d).block<3, 3>(0, 0);
++        double jrot = Eigen::AngleAxisd(Rpre.transpose() * Rpost).angle();
++        if (jdz > mapJumpZMax || jdxy > mapJumpXYMax || jrot > mapJumpRotMax) {
++            keyMeasures.at(curr_node_idx).global_pose.valid = false;
++            std::cout << BOLDYELLOW << "MAP FACTOR JUMP REJECT node " << curr_node_idx
++                      << " dz " << jdz << " dxy " << jdxy << " drot " << jrot << std::endl;
++            return;
++        }
++    }
++
+     /** Important: you must make sure the icp result is correct, or the grpah will crashed */
+     if (isOptimzed) {
+         // update the optimized pose
+@@ -701,8 +768,10 @@ PALoc::extractLocalMap(const pcl::PointCloud<pcl::PointXYZI>::Ptr &map,
+     initial_pose.linear() = rotation;
+     initial_pose.translation() = translation;
+     // Define the bounding box dimensions
+-    Eigen::Vector4f min_pt(-radius, -radius, -std::numeric_limits<float>::infinity(), 1.0);
+-    Eigen::Vector4f max_pt(radius, radius, std::numeric_limits<float>::infinity(), 1.0);
++    // [수정 2026-08-31] z 를 ±무한대로 크롭하면 다층 건물에서 위/아래층이 로컬맵에 함께 들어와
++    // 동일 형상 복도에 오정합(층 재스냅)됨 → 예측 자세 주변 ±2.5 m 로 제한 (BiCorridor 사례)
++    Eigen::Vector4f min_pt(-radius, -radius, -(float)localMapZCrop, 1.0);
++    Eigen::Vector4f max_pt(radius, radius, (float)localMapZCrop, 1.0);
+     // Create the CropBox filter
+     pcl::CropBox<pcl::PointXYZI> box_filter;
+     box_filter.setInputCloud(temp_map);
+@@ -2221,6 +2290,17 @@ PALoc::Point2PlaneICPLM(pcl::PointCloud<PointT>::Ptr measure_cloud,
+             break;
+         }
+     }
++    // [2026-09-01] relaxed acceptance: on 2026 scans vs the 2025 TLS map, environment
++    // change leaves residual tension so the 1e-6 micro-convergence above never fires
++    // (fitness 0.9+ yet 'failed', 0 map anchors on 12F/1213F). If enabled, accept a
++    // stable, high-overlap solution; the jump/rot/z guards upstream still veto bad poses.
++    if (!flag && icpAcceptFitness > 0.0 && final_fitness >= icpAcceptFitness &&
++        relative_rmse < icpAcceptRelRmse) {
++        flag = true;
++        iterate_number = -1;  // mark relaxed acceptance in logs
++        std::cout << BOLDMAGENTA << "RELAXED ICP ACCEPT: fitness " << final_fitness
++                  << " rel_rmse " << relative_rmse << std::endl;
++    }
+     return flag;
+ }
+ 

@@ -1,0 +1,27 @@
+# data and results are never committed
+data/
+results/
+result/
+*.bag
+*.db3
+*.mcap
+*.pcd
+*.ply
+*.las
+*.laz
+*.npz
+*.npy
+*.bin
+*.ext4.img
+bags*/
+prior_map/
+groundtruth/
+calibration/
+# python / build
+__pycache__/
+*.pyc
+build/
+install/
+log/
+*.bak*
+.vscode/

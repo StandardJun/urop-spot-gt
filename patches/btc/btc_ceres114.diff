@@ -1,0 +1,14 @@
+diff --git a/src/btc.cpp b/src/btc.cpp
+index d3bbd9e..28cd0ab 100755
+--- a/src/btc.cpp
++++ b/src/btc.cpp
+@@ -673,7 +673,8 @@ void BtcDescManager::PlaneGeomrtricIcp(
+     input_cloud->push_back(pi);
+   }
+   kd_tree->setInputCloud(input_cloud);
+-  ceres::Manifold *quaternion_manifold = new ceres::EigenQuaternionManifold;
++  // UROP patch (2026-12-01): Ceres 1.14 in the Noetic container has no Manifold API
++  ceres::LocalParameterization *quaternion_manifold = new ceres::EigenQuaternionParameterization;
+   ceres::Problem problem;
+   ceres::LossFunction *loss_function = nullptr;
+   Eigen::Matrix3d rot = transform.second;

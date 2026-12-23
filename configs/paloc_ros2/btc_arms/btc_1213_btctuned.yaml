@@ -1,0 +1,59 @@
+/pgo_localization:
+  ros__parameters:
+    common.lid_topic: /ouster/points
+    common.imu_topic: /imu/data
+    common.acc_cov: 0.01
+    common.b_acc_cov: 0.0001
+    common.gyr_cov: 0.001
+    common.b_gyr_cov: 1.0e-05
+    common.extrinsic_T: [-0.08715, 0.001092, 0.089578]
+    common.extrinsic_R: [-0.999284, -0.035664, 0.012672, 0.035733, -0.999348, 0.005261,
+      0.012476, 0.00571, 0.999906]
+    common.odom_link: camera_init
+    common.scan_filter_size: 0.1
+    common.map_viewer_size: 0.4
+    common.map_saved_size: 0.1
+    common.useImuFrame: false
+    common.useLoopClosure: true    # [std 09-03] loop ON + guards
+    common.saveResultBag: false
+    common.saveResultBodyFrame: true
+    common.saveKeyFrame: false
+    common.initial_pose: [-0.215284818315, 0.976533625028, 0.005875899324, 0.941769075775, -0.976438140308, -0.215164376603, -0.016518147380, -0.427527270007, -0.014866242124, -0.009293558566, 0.999846300495, -0.427523439815, 0.0, 0.0, 0.0, 1.0]   # [closing 11-24] start slid ~3.3 m back along the first corridor (radar + TLS slide test, tools/slip_or_slide.py)
+    lio.lidar_type: 3
+    lio.scan_line: 32
+    lio.scan_rate: 10
+    lio.timestamp_unit: 3
+    lio.blind: 0.5
+    lio.fov_degree: 180
+    lio.det_range: 60.0
+    lio.point_filter_num: 3
+    lio.max_iteration: 3
+    lio.filter_size_corner: 0.1
+    lio.filter_size_surf: 0.1
+    lio.filter_size_map: 0.2
+    lio.cube_side_length: 1000
+    pgo.useGlobalPrior: true
+    pgo.icpO3dType: 1
+    pgo.useZGate: false
+    pgo.loopZOffset: 2.0
+    pgo.mapJumpZMax: 0.3       # [closing 11-24] strict (standard) gate with corrected start
+    pgo.mapJumpXYMax: 1.5
+    pgo.mapJumpRotMax: 0.03    # strict (standard)
+    pgo.refineInitialPose: false
+    pgo.icpAcceptFitness: 0.9
+    pgo.icpAcceptRelRmse: 0.001
+    pgo.minLocalMapPts: 1000
+    pgo.SKIP_FRAMES: 5
+    pgo.historyKeyframeSearchRadius: 10.0
+    pgo.historyKeyframeSearchTimeDiff: 40.0
+    pgo.filterNodeNum: 10
+    pgo.loopFitnessScoreThreshold: 0.15   # [09-06] same-floor false loops scored 0.185-0.273 with camera-ON input
+    common.sequence: 1213th_floor
+    config_directory: /root/src/PALoc/paloc/config/
+    save_directory: /root/data/result/
+    prior_map_directory: /root/data/prior_map/
+    use_sim_time: false
+    # [BTC 2026-12-01] tuned BTC (sim 0.6, 3 projection planes, voxel 0.25, plane thr 0.005), score >= 0.70, plus PALoc pose gates (radius 10 m, loopZOffset)
+    pgo.btcLoopFile: "/root/data/results/btc_eval/1213_K10/loopfile_sw_c_ABC.txt"
+    pgo.btcMinScore: 0.7
+    pgo.btcUseGates: true

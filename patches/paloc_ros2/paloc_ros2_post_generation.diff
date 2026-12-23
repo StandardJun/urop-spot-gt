@@ -1,0 +1,542 @@
+diff -ruN a/paloc_ros2/include/base_type.hpp b/paloc_ros2/include/base_type.hpp
+--- a/paloc_ros2/include/base_type.hpp	2026-12-24 00:40:11.189703162 +0900
++++ b/paloc_ros2/include/base_type.hpp	2026-12-02 00:17:23.365409700 +0900
+@@ -67,11 +67,16 @@
+ extern double zGateHold;    // keep gating this long after last trigger [s]
+ extern int minLocalMapPts;  // skip map factor when cropped local map is smaller
+ extern double mapJumpZMax;  // reject map factor when ICP jumps farther than this from prediction
+-extern double localMapZCrop;  // [2026-09-13] local-map z half-height (1e9 = original, no z-crop)
+ extern double mapJumpXYMax;
+ extern double mapJumpRotMax;
+ extern bool refineInitialPose;  // false: trust yaml initial_pose, skip built-in single-scan refinement
+-extern double icpAcceptFitness;   // >0: relaxed map-ICP acceptance (fitness gate)
++extern double icpAcceptFitness;
++extern double mapGateChi2;    // [degen gate] 0 = off; else chi2 threshold on projected ICP correction
++extern double mapCovScale;    // [degen gate] covariance over-confidence scale k
++extern double mapDegenRatio;  // [degen gate] eigenvalue ratio (to max) below which a direction is degenerate
++extern double mapDegenInflate; // [degen gate] variance added along dropped directions
++extern double mapPredSigmaPerM; // [degen gate] odometry drift sigma per metre since last accepted anchor (translation)
++extern double mapPredRotPerM;   // [degen gate] odometry drift sigma per metre (rotation, rad)   // >0: relaxed map-ICP acceptance (fitness gate)
+ extern double icpAcceptRelRmse;
+ 
+ extern double historyKeyframeSearchRadius;
+@@ -82,6 +87,10 @@
+ 
+ extern double filterDis;
+ extern double LOOP_Z_OFFSET;
++extern std::string btcLoopFile;  // [BTC 2026-12-01] "" = original radius search; else precomputed BTC loop candidates
++extern double btcMinScore;
++extern bool btcUseGates;
++extern double btcMaxCorr;  // [BTC 2026-12-02] 0 = off; reject a verified loop whose correction exceeds this [m]
+ extern int filterNodeNum;
+ extern int SKIP_FRAMES;
+ 
+diff -ruN a/paloc_ros2/include/cloud_process.h b/paloc_ros2/include/cloud_process.h
+--- a/paloc_ros2/include/cloud_process.h	2026-12-24 00:40:11.262030391 +0900
++++ b/paloc_ros2/include/cloud_process.h	2026-12-01 14:31:09.393020100 +0900
+@@ -51,6 +51,10 @@
+                                int loopKeyPre, int loopKeyCur,
+                                float &score, int type,
+                                Eigen::Matrix4d &trans);
++    bool DoICPVirtualRelativeInit(std::vector<Measurement> &keyMeasures,
++                               int loopKeyPre, int loopKeyCur,
++                               float &score, int type,
++                               Eigen::Matrix4d &trans, const Eigen::Matrix4d &init_corr);
+ 
+     bool DoICPDegeneracy(std::vector<Measurement> &keyMeasures,
+                          int loopKeyPre, int loopKeyCur,
+diff -ruN a/paloc_ros2/include/paloc.h b/paloc_ros2/include/paloc.h
+--- a/paloc_ros2/include/paloc.h	2026-12-24 00:40:11.288980666 +0900
++++ b/paloc_ros2/include/paloc.h	2026-12-01 14:31:09.394020100 +0900
+@@ -175,6 +175,7 @@
+     void GraphOpt();
+ 
+     void PerformRSLoopClosure();
++    void PerformBTCLoopClosure();  // [BTC 2026-12-01]
+ 
+     void SaveData();
+ 
+@@ -356,6 +357,8 @@
+     Eigen::Vector3d eigen_values{0, 0, 0};
+     Eigen::Vector3d eigen_values_ratio_rpy{0, 0, 0};
+     Eigen::Vector3d eigen_values_ratio_xyz{0, 0, 0};
++    int lastAnchorNode = -1; double pathSinceAnchor = 50.0; int lastGateNode = -1;   // [degen gate] last keyframe whose map factor was accepted
++    Eigen::Matrix<float, 6, 6> lastMapHessian = Eigen::Matrix<float, 6, 6>::Zero();  // [degen gate] J^T J of the last map ICP (order: yaw, roll, pitch, z, x, y)
+ 
+     std::vector<double> initial_pose_vector;
+     Eigen::Matrix4d priorPose = Eigen::Matrix4d::Identity();
+diff -ruN a/paloc_ros2/src/base_type.cpp b/paloc_ros2/src/base_type.cpp
+--- a/paloc_ros2/src/base_type.cpp	2026-12-24 00:40:11.190337553 +0900
++++ b/paloc_ros2/src/base_type.cpp	2026-12-02 00:17:23.365409700 +0900
+@@ -278,8 +278,13 @@
+ double mapJumpRotMax;
+ bool refineInitialPose;
+ double icpAcceptFitness;
++double mapGateChi2;
++double mapCovScale;
++double mapDegenRatio;
++double mapDegenInflate;
++double mapPredSigmaPerM;
++double mapPredRotPerM;
+ double icpAcceptRelRmse;
+-double localMapZCrop;   // [2026-09-13] local-map z half-height; 1e9 = original (no z-crop)
+ 
+ double historyKeyframeSearchRadius;
+ double historyKeyframeSearchTimeDiff;
+@@ -289,6 +294,10 @@
+ 
+ double filterDis;
+ double LOOP_Z_OFFSET;
++std::string btcLoopFile;
++double btcMinScore;
++bool btcUseGates;
++double btcMaxCorr;
+ int filterNodeNum;
+ int SKIP_FRAMES;
+ 
+@@ -377,11 +386,20 @@
+     nh.param<double>("pgo/mapJumpXYMax", mapJumpXYMax, 1e9);
+     nh.param<double>("pgo/mapJumpRotMax", mapJumpRotMax, 1e9);
+     nh.param<bool>("pgo/refineInitialPose", refineInitialPose, true);
+-    nh.param<double>("pgo/icpAcceptFitness", icpAcceptFitness, 0.0);  // 0 = off (원본 동작)
++    nh.param<double>("pgo/icpAcceptFitness", icpAcceptFitness, 0.0);
++    nh.param<double>("pgo/mapGateChi2", mapGateChi2, 0.0);
++    nh.param<double>("pgo/mapCovScale", mapCovScale, 25.0);
++    nh.param<double>("pgo/mapDegenRatio", mapDegenRatio, 0.1);
++    nh.param<double>("pgo/mapDegenInflate", mapDegenInflate, 100.0);
++    nh.param<double>("pgo/mapPredSigmaPerM", mapPredSigmaPerM, 0.02);
++    nh.param<double>("pgo/mapPredRotPerM", mapPredRotPerM, 0.001);  // 0 = off (원본 동작)
+     nh.param<double>("pgo/icpAcceptRelRmse", icpAcceptRelRmse, 1e-3);
+-    nh.param<double>("pgo/localMapZCrop", localMapZCrop, 2.5);   // [2026-09-13] default keeps the 08-31 behaviour
+     // for stairs
+     nh.param<double>("pgo/loopZOffset", LOOP_Z_OFFSET, 10.0);
++    nh.param<std::string>("pgo/btcLoopFile", btcLoopFile, "");
++    nh.param<double>("pgo/btcMinScore", btcMinScore, 0.0);
++    nh.param<bool>("pgo/btcUseGates", btcUseGates, false);
++    nh.param<double>("pgo/btcMaxCorr", btcMaxCorr, 0.0);
+     nh.param<double>("pgo/filterDis", filterDis, 20.0);
+     nh.param<int>("pgo/filterNodeNum", filterNodeNum, 10);
+ 
+diff -ruN a/paloc_ros2/src/cloud_process.cpp b/paloc_ros2/src/cloud_process.cpp
+--- a/paloc_ros2/src/cloud_process.cpp	2026-12-24 00:40:11.271981437 +0900
++++ b/paloc_ros2/src/cloud_process.cpp	2026-12-01 14:31:09.373020100 +0900
+@@ -538,6 +538,243 @@
+ }
+ 
+ 
++// [BTC 2026-12-01] copy of DoICPVirtualRelative2 that starts from an initial correction
++bool CloudProcess::DoICPVirtualRelativeInit(std::vector<Measurement> &keyMeasures,
++                                         int loopKeyPre, int loopKeyCur,
++                                         float &score, int type,
++                                         Eigen::Matrix4d &final_trans,
++                                         const Eigen::Matrix4d &init_corr) {
++    using namespace open3d;
++    // int historyKeyframeSearchNum = 25; // enough. ex. [-25, 25] covers submap
++    // length of 50x1 = 50m if every kf gap is 1m
++    pcl::PointCloud<PointT>::Ptr cureKeyframeCloud(new pcl::PointCloud<PointT>());
++    pcl::PointCloud<PointT>::Ptr targetKeyframeCloud(
++            new pcl::PointCloud<PointT>());
++    // loopFindNearKeyframesCloud(cureKeyframeCloud, _curr_kf_idx, 0,
++    // _loop_kf_idx); // use same root of loop kf idx
++    // loopFindNearKeyframesCloud(targetKeyframeCloud, _loop_kf_idx,
++    // historyKeyframeSearchNum, _loop_kf_idx); 提取当前关键帧特征点集合，降采样
++    FindNearKeyframes(keyMeasures, cureKeyframeCloud, loopKeyCur, 0);
++    // [BTC 2026-12-01] start ICP from the externally supplied loop guess (world<-world correction of the current cloud)
++    *cureKeyframeCloud = *TransformPointCloud(cureKeyframeCloud, init_corr);
++    //    *cureKeyframeCloud =
++    //    *Local2global(keyframeLaserRawClouds.at(loopKeyCur),
++    //    keyframePosesUpdated[loopKeyCur]);
++    // 提取闭环匹配关键帧前后相邻若干帧的关键帧特征点集合，降采样
++    FindNearKeyframes(keyMeasures, targetKeyframeCloud, loopKeyPre,
++                      historyKeyframeSearchNum);
++
++    if (cureKeyframeCloud->size() < 100 || targetKeyframeCloud->size() < 100)
++        return false;
++
++    //  publishCloud(pubLoopScanLocal, cureKeyframeCloud, ros::Time::now(),
++    //               odom_link);
++    //  publishCloud(pubLoopSubmapLocal, targetKeyframeCloud, ros::Time::now(),
++    //               odom_link);
++
++    // ICP Settings
++    // static pcl::IterativeClosestPoint<PointT, PointT> icp;
++    //  pcl::GeneralizedIterativeClosestPoint<PointT, PointT> icp;
++    //  icp.setMaxCorrespondenceDistance(historyKeyframeSearchRadius * 2);
++    //  icp.setMaximumIterations(50);
++    //  icp.setTransformationEpsilon(1e-6);
++    //  icp.setEuclideanFitnessEpsilon(1e-6);
++    //  icp.setRANSACIterations(0);
++    //
++    //  // Align pointclouds
++    //  icp.setInputSource(cureKeyframeCloud);
++    //  icp.setInputTarget(targetKeyframeCloud);
++    pcl::PointCloud<PointT>::Ptr unused_result(new pcl::PointCloud<PointT>());
++    //  icp.align(*unused_result);
++
++    //*******************open 3d pcl ****************
++    //  std::shared_ptr<geometry::PointCloud> source_o3d =
++    //      GetPointCloudFromPCL(*cureKeyframeCloud);
++    //  std::shared_ptr<geometry::PointCloud> target_o3d =
++    //      GetPointCloudFromPCL(*targetKeyframeCloud);
++    std::shared_ptr<geometry::PointCloud> source_o3d =
++            GetO3dPointCloudFromPCL(*cureKeyframeCloud);
++    std::shared_ptr<geometry::PointCloud> target_o3d =
++            GetO3dPointCloudFromPCL(*targetKeyframeCloud);
++    //  *source_o3d = source_o3d->Transform(guess_matrix.cast<double>());
++
++//     source_o3d = source_o3d->VoxelDownSample(scan_filter_size);
++//    target_o3d = target_o3d->VoxelDownSample(scan_filter_size);
++    //  source_o3d = source_o3d->VoxelDownSample(0.1);
++    target_o3d = target_o3d->VoxelDownSample(0.4);
++
++    Eigen::Matrix4d icp_trans = Eigen::Matrix4d::Identity();
++
++    double max_correspondence_distance = 2.0; // 根据需求设置
++    pipelines::registration::RegistrationResult icp;
++    auto criteria = pipelines::registration::ICPConvergenceCriteria(30);
++    switch (icpO3dType) {
++        case 0:  // point-to-point icp
++            icp = pipelines::registration::RegistrationICP(
++                    *source_o3d, *target_o3d, max_correspondence_distance, Eigen::Matrix4d::Identity(),
++                    pipelines::registration::TransformationEstimationPointToPoint(),
++                    criteria);
++            break;
++        case 1:  // Point-to-plane
++            target_o3d->EstimateNormals(geometry::KDTreeSearchParamHybrid(2.0, 20));
++            icp = pipelines::registration::RegistrationICP(
++                    *source_o3d, *target_o3d, max_correspondence_distance, Eigen::Matrix4d::Identity(),
++                    pipelines::registration::TransformationEstimationPointToPlane(),
++                    criteria);
++            break;
++        case 2:
++            target_o3d->EstimateNormals(geometry::KDTreeSearchParamHybrid(2.0, 20));
++            icp = pipelines::registration::RegistrationGeneralizedICP(
++                    *source_o3d, *target_o3d, max_correspondence_distance, Eigen::Matrix4d::Identity(),
++                    pipelines::registration::TransformationEstimationForGeneralizedICP(),
++                    criteria);
++            break;
++        default:
++            std::cout << " evaluation error type!!!!! " << std::endl;
++            break;
++    }
++    icp_trans = icp.transformation_;
++    score = icp.inlier_rmse_;
++    double overlap = icp.fitness_;
++
++    //  pcl::transformPointCloud(*cureKeyframeCloud, *unused_result,
++    //                           trans.cast<float>());
++    *unused_result = *TransformPointCloud(cureKeyframeCloud, icp_trans);
++    final_trans = icp_trans * init_corr * final_trans;
++    if (1) {
++        std::cout << "LOOP ICP ALIGNED POINTS: " << cureKeyframeCloud->size() << " " << target_o3d->points_.size()
++                  << " " << score << " " << overlap << std::endl;
++    }
++    if (score > loopFitnessScoreThreshold || overlap < 0.7 || score == 0.0) {
++        // do corse to fine icp
++        std::cout << "LOOP ICP FAILED: " << cureKeyframeCloud->size() << " " << target_o3d->points_.size()
++                  << " " << score << " " << overlap << std::endl;
++        return false;
++    }
++
++    // 使用 EigenMatrixToTensor 转换 Eigen 矩阵到 Open3D Tensor
++    open3d::core::Tensor transformation_tensor = open3d::core::eigen_converter::EigenMatrixToTensor(
++            icp.transformation_);
++    // 将旧版 Open3D 点云转换为新版
++    open3d::t::geometry::PointCloud source_o3d_new = open3d::t::geometry::PointCloud::FromLegacy(*source_o3d);
++    open3d::t::geometry::PointCloud target_o3d_new = open3d::t::geometry::PointCloud::FromLegacy(*target_o3d);
++    bool flag = false;
++    try {
++        open3d::core::Tensor information_matrix = open3d::t::pipelines::registration::GetInformationMatrix(
++                source_o3d_new,
++                target_o3d_new,
++                max_correspondence_distance,
++                transformation_tensor);
++        // 将 Tensor 转换为 Eigen 矩阵
++        Eigen::MatrixXd ifm_eigen = open3d::core::eigen_converter::TensorToEigenMatrixXd(information_matrix);
++        if (ifm_eigen.rows() == 6 && ifm_eigen.cols() == 6) {
++            icp_cov = ifm_eigen.inverse() * 1e-3;
++            flag = true;
++            std::cout << "O3D LOOP ICP COV: \n" << icp_cov.diagonal().transpose() << std::endl;
++        } else {
++            std::cerr << BOLDRED << "Information matrix is not 6x6. Cannot compute covariance matrix." << std::endl;
++        }
++    } catch (const std::runtime_error &e) {
++        std::cerr << "Runtime error: " << e.what() << std::endl;
++        std::cerr
++                << "Check if the point clouds have sufficient correspondences and adjust the max_correspondence_distance parameter if necessary."
++                << std::endl;
++        icp_cov = Eigen::Matrix<double, 6, 6>::Identity();
++    }
++    std::cout << BOLDGREEN << "ICP COV: " << icp_cov.diagonal().transpose() << std::endl;
++    if (!flag)
++        return false;
++
++    /*if (score == 0.0 || score > loopFitnessScoreThreshold || overlap < 0.8) {
++        // icp failed
++
++        // get corresspondences
++        icp_trans.setIdentity();
++        geometry::KDTreeFlann kdtree;
++        kdtree.SetGeometry(*target_o3d);
++
++        // get corressponding cloud
++        shared_ptr<geometry::PointCloud> corresponding_cloud_source(new geometry::PointCloud());
++        shared_ptr<geometry::PointCloud> corresponding_cloud_target(new geometry::PointCloud());
++
++        double error2 = 0.0;
++
++        {
++            double error2_private = 0.0;
++            for (int i = 0; i < (int) source_o3d->points_.size(); i++) {
++                std::vector<int> indices(1);
++                std::vector<double> dists(1);
++                const auto &point = source_o3d->points_[i];
++                if (kdtree.SearchHybrid(point, 1.0, 1, indices, dists) > 0) {
++                    error2_private += dists[0];
++                    corresponding_cloud_source->points_.push_back(
++                            source_o3d->points_.at(i));
++                    corresponding_cloud_target->points_.push_back(
++                            target_o3d->points_.at(indices[0]));
++                }
++            }
++        }
++
++        size_t corres_number = corresponding_cloud_source->points_.size();
++        double fitness_ = (double) corres_number / (double) source_o3d->points_.size();
++        double inlier_rmse_ = std::sqrt(error2 / (double) corres_number);
++
++        std::cout << "befroe teaser, rmse and overlap: " << inlier_rmse_ << " " << overlap << std::endl;
++
++        // use teaser
++        bool global_flag = coarse_reg_teaser(corresponding_cloud_source, corresponding_cloud_target, icp_trans, 1.0,
++                                             10);
++        if (global_flag != -1) {
++            switch (method) {
++                case 0:  // point-to-point icp
++                    icp = pipelines::registration::RegistrationICP(
++                            *source_o3d, *target_o3d, 1.0, icp_trans,
++                            pipelines::registration::TransformationEstimationPointToPoint(),
++                            criteria);
++                    break;
++                case 1:  // Point-to-plane
++                    source_o3d->EstimateNormals(geometry::KDTreeSearchParamHybrid(1.0, 30));
++                    target_o3d->EstimateNormals(geometry::KDTreeSearchParamHybrid(1.0, 30));
++                    icp = pipelines::registration::RegistrationICP(
++                            *source_o3d, *target_o3d, 1.0, icp_trans,
++                            pipelines::registration::TransformationEstimationPointToPlane(),
++                            criteria);
++                    break;
++                case 2:
++                    source_o3d->EstimateNormals(geometry::KDTreeSearchParamHybrid(1.0, 30));
++                    target_o3d->EstimateNormals(geometry::KDTreeSearchParamHybrid(1.0, 30));
++                    icp = pipelines::registration::RegistrationGeneralizedICP(
++                            *source_o3d, *target_o3d, 1.0, icp_trans,
++                            pipelines::registration::TransformationEstimationForGeneralizedICP(),
++                            criteria);
++                    break;
++                default:
++                    std::cout << "evaluation error type!!!!! " << std::endl;
++                    break;
++            }
++            icp_trans = icp.transformation_;
++            score = icp.inlier_rmse_;
++            double overlap = icp.fitness_;
++            std::cout << BOLDBLUE << "GLOBAL REGSITEARATION BEGIN, quality, score and overlap: " <<
++                      global_flag << " " << score << " " << overlap << std::endl;
++            if (score == 0.0 ||  score > loopFitnessScoreThreshold || overlap < 0.7)
++                return false;
++
++            icp_trans = icp.transformation_;
++            score = icp.inlier_rmse_;
++
++            final_trans = icp_trans * final_trans;
++            std::cout << BOLDBLUE << "GLOBAL REGSITEARATION success, score and overlap: " << score << " "
++                      << icp.fitness_ << std::endl;
++        } else {
++            std::cout << BOLDBLUE << "GLOBAL REGSITEARATION FAILED!!!!!!!" << std::endl;
++            return false;
++        }
++    }*/
++    return true;
++}
++
++
+ bool CloudProcess::DoICPDegeneracy(std::vector<Measurement> &keyMeasures,
+                                    int loopKeyPre, int loopKeyCur,
+                                    float &score, int type,
+diff -ruN a/paloc_ros2/src/paloc.cpp b/paloc_ros2/src/paloc.cpp
+--- a/paloc_ros2/src/paloc.cpp	2026-12-24 00:40:11.296745108 +0900
++++ b/paloc_ros2/src/paloc.cpp	2026-12-02 00:17:23.405409800 +0900
+@@ -706,13 +706,61 @@
+     // ICP (floor re-snap) pulls the pose far from the odometry prediction. Legit map
+     // corrections are cm-scale (odometry z-drift ~4cm/123s), so a large jump is a
+     // misregistration signature, not a correction. Reject the factor, keep odometry.
+-    if (isOptimzed) {
++    // [degen gate] noise model built here so that the chi2 branch can override it
++    Eigen::Matrix<double, 6, 6> map_factor_cov = icp_cov.matrix().cast<double>();
++    if (isOptimzed && mapGateChi2 > 0.0) {
++        // ---- DEGEN GATE: decompose the ICP correction along the Hessian eigenvectors ----
++        Eigen::Matrix3d Rpre = Pose6D2Matrix(pre_icp_pose).block<3, 3>(0, 0);
++        Eigen::Matrix3d Rpost = Pose6D2Matrix(predict_pose6d).block<3, 3>(0, 0);
++        Eigen::Vector3d dt_xyz(predict_pose6d.x - pre_icp_pose.x, predict_pose6d.y - pre_icp_pose.y, predict_pose6d.z - pre_icp_pose.z);
++        Eigen::AngleAxisd dR(Rpost * Rpre.transpose()); Eigen::Vector3d dr_xyz = dR.axis() * dR.angle();   // world-frame rotation vector (x,y,z)
++        // Hessian blocks in matA order: rot [yaw(z), roll(x), pitch(y)], trans [z, x, y]  -> permute to (x,y,z)
++        Eigen::Matrix<double, 6, 6> H = lastMapHessian.cast<double>();
++        Eigen::Matrix3d Hr_zxy = H.block<3, 3>(0, 0), Ht_zxy = H.block<3, 3>(3, 3);
++        Eigen::Matrix3d P; P << 0, 1, 0,  0, 0, 1,  1, 0, 0;   // (x,y,z) = P * (z,x,y)
++        Eigen::Matrix3d Hr = P * Hr_zxy * P.transpose(), Ht = P * Ht_zxy * P.transpose();
++        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> er(Hr), et(Ht);
++        // prediction uncertainty grows with distance travelled since the last accepted anchor (innovation test, not a fixed threshold)
++        // path length travelled since the last accepted anchor (accumulated over consecutive keyframes; loops do not shrink it)
++        if (lastGateNode >= 0 && lastGateNode < curr_node_idx && curr_node_idx < (int)keyMeasures.size()) {
++            const Pose6D &pp = keyMeasures.at(lastGateNode).key_pose, &pc = keyMeasures.at(curr_node_idx).key_pose;
++            pathSinceAnchor += std::sqrt((pp.x-pc.x)*(pp.x-pc.x) + (pp.y-pc.y)*(pp.y-pc.y) + (pp.z-pc.z)*(pp.z-pc.z));
++        }
++        lastGateNode = curr_node_idx;
++        double D = pathSinceAnchor;
++        double pred_t = std::pow(mapPredSigmaPerM * D, 2) + 1e-4, pred_r = std::pow(mapPredRotPerM * D, 2) + 1e-6;
++        double chi2 = 0.0; int kept = 0; Eigen::Vector3d dt_keep = Eigen::Vector3d::Zero(), dr_keep = Eigen::Vector3d::Zero();
++        Eigen::Matrix3d cov_t = Eigen::Matrix3d::Zero(), cov_r = Eigen::Matrix3d::Zero();
++        for (int i = 0; i < 3; ++i) {
++            double lt = et.eigenvalues()(i), lr = er.eigenvalues()(i);
++            Eigen::Vector3d vt = et.eigenvectors().col(i), vr = er.eigenvectors().col(i);
++            bool degen_t = lt < mapDegenRatio * et.eigenvalues().maxCoeff() || lt < 1e-6;
++            bool degen_r = lr < mapDegenRatio * er.eigenvalues().maxCoeff() || lr < 1e-6;
++            double ct = vt.dot(dt_xyz), cr = vr.dot(dr_xyz);
++            if (!degen_t) { dt_keep += ct * vt; chi2 += ct * ct / (mapCovScale / lt + pred_t); kept++; cov_t += vt * vt.transpose() * (mapCovScale / lt); }
++            else          { cov_t += vt * vt.transpose() * (mapCovScale / std::max(lt, 1e-3) + mapDegenInflate); }
++            if (!degen_r) { dr_keep += cr * vr; chi2 += cr * cr / (mapCovScale / lr + pred_r); kept++; cov_r += vr * vr.transpose() * (mapCovScale / lr); }
++            else          { cov_r += vr * vr.transpose() * (mapCovScale / std::max(lr, 1e-3) + mapDegenInflate); }
++        }
++        if (kept == 0 || chi2 > mapGateChi2) {
++            keyMeasures.at(curr_node_idx).global_pose.valid = false;
++            std::cout << BOLDYELLOW << "DEGEN GATE REJECT node " << curr_node_idx << " chi2 " << chi2 << " kept " << kept
++                      << " |dt| " << dt_xyz.norm() << " |dr| " << dr_xyz.norm() << std::endl;
++            return;
++        }
++        // rebuild the factor pose = prediction + kept components only
++        Eigen::Matrix3d Rk = Eigen::AngleAxisd(dr_keep.norm(), dr_keep.norm() > 1e-9 ? dr_keep.normalized() : Eigen::Vector3d::UnitZ()).toRotationMatrix() * Rpre;
++        Eigen::Matrix4d Tk = Eigen::Matrix4d::Identity(); Tk.block<3, 3>(0, 0) = Rk;
++        Tk(0, 3) = pre_icp_pose.x + dt_keep(0); Tk(1, 3) = pre_icp_pose.y + dt_keep(1); Tk(2, 3) = pre_icp_pose.z + dt_keep(2);
++        predict_pose6d = Matrix2Pose6D(Tk);
++        map_factor_cov.setZero(); map_factor_cov.block<3, 3>(0, 0) = cov_r; map_factor_cov.block<3, 3>(3, 3) = cov_t;   // gtsam order: rot(x,y,z), trans(x,y,z)
++        lastAnchorNode = curr_node_idx; pathSinceAnchor = 0.0;
++        std::cout << BOLDGREEN << "DEGEN GATE ACCEPT node " << curr_node_idx << " chi2 " << chi2 << " kept " << kept << " D " << D
++                  << " dropped_t " << (dt_xyz - dt_keep).norm() << " dropped_r " << (dr_xyz - dr_keep).norm() << std::endl;
++    } else if (isOptimzed) {
+         double jdx = predict_pose6d.x - pre_icp_pose.x, jdy = predict_pose6d.y - pre_icp_pose.y;
+         double jdz = std::fabs(predict_pose6d.z - pre_icp_pose.z);
+         double jdxy = std::sqrt(jdx * jdx + jdy * jdy);
+-        // rotation delta too: an orientation-erroneous anchor rigidly rotates the whole
+-        // odometry chain about itself (z-warp growing with distance) - translation-only
+-        // checks miss it (observed: 12F +3.5 m z-bump from one pitch-off anchor).
+         Eigen::Matrix3d Rpre = Pose6D2Matrix(pre_icp_pose).block<3, 3>(0, 0);
+         Eigen::Matrix3d Rpost = Pose6D2Matrix(predict_pose6d).block<3, 3>(0, 0);
+         double jrot = Eigen::AngleAxisd(Rpre.transpose() * Rpost).angle();
+@@ -733,7 +781,7 @@
+         keyMeasures.at(curr_node_idx).global_score = total_rmse;
+ 
+         // add map factor
+-        priorMapPoseGaussianNoise = noiseModel::Gaussian::Covariance(icp_cov.matrix().cast<double>());
++        priorMapPoseGaussianNoise = noiseModel::Gaussian::Covariance(map_factor_cov);
+         PriorFactor<Pose3> map_pose_factor(X(curr_node_idx), final_pose, priorMapPoseGaussianNoise);
+         std::unique_lock<std::mutex> graph_guard(mtxPosegraph);
+         newFactors.add(map_pose_factor);
+@@ -774,8 +822,8 @@
+     // Define the bounding box dimensions
+     // [수정 2026-08-31] z 를 ±무한대로 크롭하면 다층 건물에서 위/아래층이 로컬맵에 함께 들어와
+     // 동일 형상 복도에 오정합(층 재스냅)됨 → 예측 자세 주변 ±2.5 m 로 제한 (BiCorridor 사례)
+-    Eigen::Vector4f min_pt(-radius, -radius, -(float)localMapZCrop, 1.0);
+-    Eigen::Vector4f max_pt(radius, radius, (float)localMapZCrop, 1.0);
++    Eigen::Vector4f min_pt(-radius, -radius, -2.5f, 1.0);
++    Eigen::Vector4f max_pt(radius, radius, 2.5f, 1.0);
+     // Create the CropBox filter
+     pcl::CropBox<pcl::PointXYZI> box_filter;
+     box_filter.setInputCloud(temp_map);
+@@ -1621,7 +1669,70 @@
+     return true;
+ }
+ 
++// [BTC 2026-12-01] Loop candidates come from a precomputed BTC result file instead of the radius search.
++// Row: t_cur t_pre score Z(16, pose of cur body in pre body frame per BTC) Orel(16, same from pure odometry, sanity check only).
++// The candidate is then verified/refined by the SAME loop ICP and acceptance test as the original pipeline.
++void PALoc::PerformBTCLoopClosure() {
++    struct BtcRow { double tc, tp, score; Eigen::Matrix4d Z, O; };
++    static std::vector<BtcRow> rows; static bool loaded = false; static size_t next = 0;
++    if (!loaded) {
++        std::ifstream f(btcLoopFile); BtcRow r; double v[32];
++        while (f >> r.tc >> r.tp >> r.score) {
++            for (int i = 0; i < 32; ++i) f >> v[i];
++            for (int i = 0; i < 16; ++i) { r.Z(i / 4, i % 4) = v[i]; r.O(i / 4, i % 4) = v[16 + i]; }
++            rows.push_back(r);
++        }
++        loaded = true;
++        std::cout << "BTCLOOP loaded " << rows.size() << " candidates from " << btcLoopFile << " minScore " << btcMinScore << " gates " << btcUseGates << std::endl;
++    }
++    if (keyMeasures.size() < 10) return;
++    int n = keyMeasures.size(); double tlast = keyMeasures.at(n - 1).odom_time;
++    while (next < rows.size() && rows[next].tc <= tlast) {
++        const BtcRow r = rows[next++];
++        if (r.score < btcMinScore) continue;
++        int kc = -1, kp = -1;
++        for (int i = n - 1; i >= 0; --i) {
++            double t = keyMeasures.at(i).odom_time;
++            if (kc < 0 && std::fabs(t - r.tc) < 0.06) kc = i;
++            if (std::fabs(t - r.tp) < 0.06) { kp = i; break; }
++            if (t < r.tp - 1.0) break;
++        }
++        if (kc < 0 || kp < 0) { std::cout << "BTCLOOP nokf " << std::fixed << r.tc << " " << r.tp << std::endl; continue; }
++        Eigen::Matrix4d Kc = Pose6D2Matrix(keyMeasures.at(kc).key_pose), Kp = Pose6D2Matrix(keyMeasures.at(kp).key_pose);
++        Eigen::Matrix4d Uc = Pose6D2Matrix(keyMeasures.at(kc).updated_pose), Up = Pose6D2Matrix(keyMeasures.at(kp).updated_pose);
++        double chk = ((Kp.inverse() * Kc).inverse() * r.O - Eigen::Matrix4d::Identity()).norm();
++        double dz = std::fabs(Uc(2, 3) - Up(2, 3)), dist = (Uc.block<3, 1>(0, 3) - Up.block<3, 1>(0, 3)).norm();
++        if (btcUseGates && (dz > LOOP_Z_OFFSET || dist > historyKeyframeSearchRadius)) {
++            std::cout << "BTCLOOP gated kc " << kc << " kp " << kp << " score " << r.score << " dz " << dz << " dist " << dist << std::endl; continue;
++        }
++        Eigen::Matrix4d W = Up * r.Z, init = W * Uc.inverse();
++        float loopScore = std::numeric_limits<float>::max();
++        std::unique_lock<std::mutex> icp_guard(mtxICP);
++        Eigen::Matrix4d trans_cur2pre = Uc;
++        bool flag = cloud_process_.DoICPVirtualRelativeInit(keyMeasures, kp, kc, loopScore, 0, trans_cur2pre, init);
++        Eigen::Matrix6d LOOP_cov = cloud_process_.icp_cov;
++        icp_guard.unlock();
++        Eigen::Matrix4d corr = trans_cur2pre * Uc.inverse();
++        if (flag && btcMaxCorr > 0.0 && corr.block<3, 1>(0, 3).norm() > btcMaxCorr) { flag = false; std::cout << "BTCLOOP jumpreject corr " << corr.block<3, 1>(0, 3).norm() << std::endl; }
++        std::cout << "BTCLOOP cand kc " << kc << " kp " << kp << " t " << std::fixed << r.tc << " " << r.tp << " btc " << r.score << " odomchk " << chk << " dz " << dz << " dist " << dist
++                  << " accepted " << flag << " icp " << loopScore << " corr " << corr.block<3, 1>(0, 3).norm() << std::endl;
++        if (flag) {
++            Pose3 poseTo = Pose6dTogtsamPose3(keyMeasures.at(kp).updated_pose);
++            Pose6D p = Matrix2Pose6D(trans_cur2pre);
++            Pose3 poseFrom(gtsam::Rot3::RzRyRx(p.roll, p.pitch, p.yaw), gtsam::Point3(p.x, p.y, p.z));
++            LOOPGaussianNoise = noiseModel::Gaussian::Covariance(LOOP_cov.matrix().cast<double>());
++            std::unique_lock<std::mutex> loop_guard(mtxLoopContainer);
++            loopIndexQueue.push_back(make_pair(kc, kp));
++            loopPoseQueue.push_back(poseFrom.between(poseTo));
++            loopGaussianNoiseQueue.push_back(LOOPGaussianNoise);
++            loop_guard.unlock();
++            loopIndexCheckedMap[kc] = kp;
++        }
++    }
++}
++
+ void PALoc::PerformRSLoopClosure(void) {
++    if (!btcLoopFile.empty()) { PerformBTCLoopClosure(); return; }
+     if (keyMeasures.size() < 10) return;
+     // 当前关键帧索引，候选闭环匹配帧索引
+     int loopKeyCur = keyMeasures.size() - 1;
+@@ -2142,6 +2253,7 @@
+         matAtB = matAt * matB;  // -JT*e
+         matX = matAtA.colPivHouseholderQr().solve(matAtB);         // solve AX=b, JTJX=-JTe
+         icp_cov = matAtA.inverse();
++        lastMapHessian = matAtA;  // [degen gate] keep the latest J^T J
+ 
+         // NOTE: Handling with the degeneracy problem according to the paper
+         // J. Zhang, M. Kaess and S. Singh, "On degeneracy of optimization-based state estimation problems,"
+@@ -2327,6 +2439,7 @@
+         Eigen::VectorXf matAtB = matA.transpose() * matB;
+         Eigen::VectorXf matX = matAtA.colPivHouseholderQr().solve(matAtB);
+         icp_cov = matAtA.inverse();
++        lastMapHessian = matAtA;  // [degen gate] keep the latest J^T J
+         if (iterCount == 0) {
+             CheckDegeneracy(matAtA);
+         }

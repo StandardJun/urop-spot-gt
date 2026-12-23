@@ -1,0 +1,15 @@
+/**:
+  ros__parameters:
+    camera:
+      model: Pinhole
+      width: 640
+      height: 480
+      scale: 1.0
+      fx: 218.4324
+      fy: 218.1800
+      cx: 318.4204
+      cy: 217.4924
+      d0: 0.0
+      d1: 0.0
+      d2: 0.0
+      d3: 0.0
